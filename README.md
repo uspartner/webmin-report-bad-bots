@@ -6,6 +6,12 @@
 
 Full guide with pictures, every setting explained: https://uspartner.ca/guides:badbots:start
 
+## Screenshots
+
+![The Report Bad Bots page in Webmin (example data)](screenshots/badbots-webmin-page.png)
+
+![One report letter, with the log lines as proof](screenshots/badbots-letter.png)
+
 ## What it does
 
 1. **Finds the bad bots:** from fail2ban, from your firewall, and from your own list.
@@ -39,7 +45,9 @@ Full guide with pictures, every setting explained: https://uspartner.ca/guides:b
    ```
 6. The daily task (7:20 every morning):
    ```
-   printf '# Report Bad Bots: the daily task\n20 7 * * * root /usr/local/sbin/report-bad-bots --cron >/dev/null 2>&1\n' > /etc/cron.d/report-bad-bots
+   printf '# Report Bad Bots: the daily task
+20 7 * * * root /usr/local/sbin/report-bad-bots --cron >/dev/null 2>&1
+' > /etc/cron.d/report-bad-bots
    ```
 
 **To update later:** do only the `install` line of step 2. The `cp` lines would erase your own settings.
