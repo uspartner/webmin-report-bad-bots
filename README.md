@@ -2,6 +2,8 @@
 
 **In short:** when fail2ban or your firewall blocks an attacking machine, this program writes one polite letter, with the proof, to the company that owns that address (its "abuse" desk). It reads their answers, and sends you a short summary every day. A Webmin page lets you see and change everything. Your own addresses are never reported.
 
+> **Made with the help of an AI assistant (Claude), then tested by us on our own servers.** Please look it over before you use it on an important server.
+
 Full guide with pictures, every setting explained: https://uspartner.ca/guides:badbots:start
 
 ## What it does
