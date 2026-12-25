@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+# Report Bad Bots 1.0 - by USPartner.ca
+# Sources of bad bots: fail2ban (its list of blocked machines), the firewall (addresses blocked
+# by hand, reported only with fresh proof from the web logs) and your own list (/etc/report-bad-bots.list). - https://uspartner.ca/guides/badbots/start
+#
+# Tells the owner of a network (the "abuse" desk of the provider) when one of their machines
+# attacks your server, with the proof from your logs, and reads their answers.
+#
+# How it works, once a day:
+#  1. It reads the machines fail2ban blocked for an attack in the last 26 hours, and the addresses
+#     blocked by hand in the firewall that attacked in the last 26 hours (proof from the web logs).
+#  2. For each one it asks the public register (whois) for the abuse address of its provider.
+#  3. It writes ONE short report in English per provider, with the log lines, and sends it.
+#  4. It reads your mailbox for answers and sends you a summary.
+#  It keeps an exact copy of every report it sends in state_dir/sent (TAG.eml), for keep_copies_days.
+# Limits: at most max_reports mails per run; an address is reported once per report_again_days;
+# one follow-up if it attacks again after followup_after_days with no answer.
+#
+# Settings: /etc/report-bad-bots.conf    Use: report-bad-bots --test | --send | --cron
+#   --test  shows what would be sent, sends nothing
+#   --send  sends the reports and reads the answers
+#   --cron  does what the "mode" setting says (send, test or off): used by the daily task
+import sqlite3, time, json, os, re, subprocess, sys, ipaddress, email, email.utils, email.policy
+from email.message import EmailMessage
+from collections import defaultdict
+
+CONF_FILE = '/etc/report-bad-bots.conf'
+DEFAULTS = {
+    'site_name': 'example.com', 'server_ip': '203.0.113.10', 'also_hosting': '',
+    'from_name': 'example.com support', 'from_address': 'support@example.com', 'summary_to': 'support@example.com',
+    'own_networks': '203.0.113.0/28', 'maildir': '', 'tag': 'RBB', 'mode': 'test',
+    'max_reports': '20', 'report_again_days': '30', 'followup_after_days': '7',
+    'fail2ban_db': '/var/lib/fail2ban/fail2ban.sqlite3', 'state_dir': '/var/lib/report-bad-bots',
+    'log_file': '/var/log/report-bad-bots.log', 'jails': '',
+    'sources': 'fail2ban, firewall, list', 'list_file': '/etc/report-bad-bots.list', 'access_logs': '/var/log/apache2/*access*log /var/log/nginx/*access*log /var/log/virtualmin/*_access_log',
+    'xarf_domains': 'digitalocean.com', 'keep_copies_days': '168', 'xarf_version': '4',
+}
+# X-ARF: the machine-readable form some providers read automatically. Version 4 (xarf.org, setting
+# xarf_version = 4, the default): login_attack or reconnaissance; when an attack fits neither, version 3
+# (github.com/abusix/xarf) is sent for it, which v4 readers also accept. xarf_version = 3: always version 3.
+# jail -> (ReportType, the door of our server that was attacked)
+XARF_TYPE = {
+    'sshd': ('LoginAttack', 22), 'postfix-sasl': ('LoginAttack', 587), 'dovecot': ('LoginAttack', 993),
+    'webmin-auth': ('LoginAttack', 10000), 'wordpress': ('LoginAttack', 443), 'nginx-http-auth': ('LoginAttack', 443),
+    'apache-auth': ('LoginAttack', 443), 'pam-generic': ('LoginAttack', 22), 'postfix': ('Exploit', 25),
+}
+XARF_DEFAULT = ('Exploit', 443)   # web scanning, probing for scripts and hidden files, firewall and list addresses
+JAILS = {  # fail2ban jail -> what the machine did, in plain words (the words go in the report)
+    'usp-webscan': 'scanning for hidden files, backdoors and web shells (e.g. /.env, wp_filemanager.php)',
+    'webscan': 'scanning for hidden files, backdoors and web shells (e.g. /.env, wp_filemanager.php)',
+    'apache-noscript': 'requesting many non-existent scripts (PHP probing)',
+    'apache-botsearch': 'searching for known vulnerable web applications',
+    'apache-shellshock': 'Shellshock exploit attempt',
+    'apache-overflows': 'oversized requests (buffer overflow attempt)',
+    'apache-auth': 'trying to read protected files (.htaccess, .htpasswd, server-status) or failed logins',
+    'apache-badbots': 'known malicious robot',
+    'nginx-botsearch': 'searching for known vulnerable web applications',
+    'nginx-http-auth': 'repeated failed logins to a protected area',
+    'sshd': 'SSH password guessing (brute force)',
+    'postfix': 'abusing our mail server (relay attempts / protocol abuse)',
+    'postfix-sasl': 'mail password guessing (SMTP AUTH brute force)',
+    'dovecot': 'mailbox password guessing (IMAP/POP3 brute force)',
+    'webmin-auth': 'control panel password guessing',
+    'pam-generic': 'repeated failed logins',
+    'wordpress': 'WordPress login password guessing',
+    'firewall': 'attacks seen in our logs (below); we blocked this address in our firewall',
+    'list': 'attacks seen on our server (below)',
+}
+SKIP_DOMAINS = ('ripe.net', 'arin.net', 'apnic.net', 'lacnic.net', 'afrinic.net', 'example.com', 'iana.org',
+                'nic.ad.jp', 'twnic.net.tw', 'krnic.or.kr', 'cnnic.cn', 'vnnic.vn', 'idnic.net')
+TAGRE = None
+
+def read_conf():
+    c = dict(DEFAULTS)
+    try:
+        for line in open(CONF_FILE, encoding='utf8'):
+            line = line.split('#', 1)[0].strip()
+            if '=' in line:
+                k, v = line.split('=', 1); c[k.strip()] = v.strip()
+    except FileNotFoundError:
+        pass
+    return c
+
+C = read_conf()
+STATE = os.path.join(C['state_dir'], 'state.json')
+TAGRE = re.compile(re.escape(C['tag']) + r'\d{8}-\d+')
+
+def log(m):
+    try:
+        with open(C['log_file'], 'a') as f: f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + m + '\n')
+    except OSError:
+        pass
+
+def load():
+    try: return json.load(open(STATE))
+    except Exception: return {'ips': {}, 'reports': [], 'replies': [], 'seen_mail': []}
+
+def save(s):
+    os.makedirs(C['state_dir'], exist_ok=True)
+    t = STATE + '.tmp'; json.dump(s, open(t, 'w'), indent=1); os.replace(t, STATE)
+
+def own_nets():
+    out = []
+    for n in re.split(r'[\s,]+', C['own_networks']):
+        try:
+            if n: out.append(ipaddress.ip_network(n, strict=False))
+        except ValueError: pass
+    return out
+
+def abuse_contacts(ip):
+    try: out = subprocess.run(['whois', ip], capture_output=True, text=True, timeout=40).stdout
+    except Exception: return []
+    found = []
+    for line in out.splitlines():
+        l = line.strip()
+        if 'abuse' in l.lower():
+            for e in re.findall(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', l):
+                e = e.lower().strip('.\'"')
+                if not e.endswith(SKIP_DOMAINS) and e not in found: found.append(e)
+    ab = [e for e in found if 'abuse' in e.split('@')[0]]
+    if not ab: ab = [e for e in found if re.search(r'security|noc|soc|cert|trust|compliance|report', e.split('@')[0])]
+    return ab[:2]
+
+def evidence(data, n=6):
+    try: d = json.loads(data)
+    except Exception: return []
+    return [(''.join(m) if isinstance(m, list) else str(m)) for m in d.get('matches', [])][:n]
+
+def firewall_ips():
+    """Single addresses blocked by hand in firewalld (rich rules 'drop' or 'reject' without a port)."""
+    try: out = subprocess.run(['firewall-cmd', '--permanent', '--list-all-zones'], capture_output=True, text=True, timeout=30).stdout
+    except Exception: return []
+    ips = []
+    for m in re.finditer(r'rule (?:priority="[-\d]+" )?family="ipv4" source address="([\d.]+)(?:/32)?" (drop|reject)\s*$', out, re.M):
+        ips.append(m.group(1))
+    return sorted(set(ips))
+
+def log_proof(ip, days=3, n=6):
+    """The newest lines of the web logs for this address (last few days) and the time of the last one."""
+    import glob
+    files = []
+    for g in re.split(r'\s+', C['access_logs'].strip()):
+        files += [f for f in glob.glob(g) if not f.endswith('.gz')]
+    lines = []; last = 0; limit = time.time() - days * 86400
+    for f in files:
+        try:
+            if os.path.getmtime(f) < limit: continue
+            p = subprocess.run(['grep', '-h', '^' + re.escape(ip) + ' ', f], capture_output=True, text=True, timeout=60)
+        except Exception: continue
+        for l in p.stdout.splitlines():
+            m = re.search(r'\[(\d+/\w+/\d+:\d+:\d+:\d+ [-+]\d+)\]', l)
+            if not m: continue
+            try: t = time.mktime(time.strptime(m.group(1).split()[0], '%d/%b/%Y:%H:%M:%S'))
+            except ValueError: continue
+            if t >= limit: lines.append((t, l.strip()))
+    lines.sort()
+    if lines: last = lines[-1][0]
+    return last, len(lines), [l for t, l in lines[-n:]]
+
+def list_ips():
+    """The addresses you want to report by hand: one per line, 'IP  what it did' (the note is optional)."""
+    out = []
+    try:
+        for line in open(C['list_file'], encoding='utf8'):
+            line = line.strip()
+            if not line or line.startswith('#'): continue
+            p = line.split(None, 1)
+            try: ipaddress.ip_address(p[0])
+            except ValueError: continue
+            out.append((p[0], p[1].lstrip('# ').strip() if len(p) > 1 else ''))
+    except FileNotFoundError: pass
+    return out
+
+def utc(ts): return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(ts))
+
+def tzname():
+    off = -time.timezone if not time.localtime().tm_isdst else -time.altzone
+    return 'UTC%+d' % (off // 3600)
+
+def build_body(items, followup):
+    host = C['site_name'] + (', also hosting ' + C['also_hosting'] if C['also_hosting'] else '')
+    b = ['Hello,\n']
+    if followup:
+        b.append('This is a follow-up to our earlier report: the address(es) below are still attacking our server.\n')
+    b.append('The following IP address(es) in your network attacked our server %s (%s).' % (host, C['server_ip']))
+    b.append('Our firewall blocked them automatically. None of the files they asked for exist on our server.')
+    b.append('Please investigate: these are often hacked or abused machines.\n')
+    for it in items:
+        b.append('IP address: %s' % it['ip'])
+        b.append('What it did: %s' % (it.get('note') or JAILS.get(it['jail'], 'attack blocked by our firewall rule "%s"' % it['jail'])))
+        if it['failures']: b.append('When: %s (%d attempts seen)' % (utc(it['time']), it['failures']))
+        if it['lines']:
+            b.append('Log lines from our server (local time is %s):' % tzname())
+            for l in it['lines']: b.append('  ' + l[:300])
+        b.append('')
+    b.append('This report was sent by the automated abuse reporting of %s. Replies to this address are read.' % C['site_name'])
+    b.append('Thank you.\n\n%s\n%s' % (C['from_name'], C['from_address']))
+    return '\n'.join(b)
+
+def wants_xarf(to):
+    doms = [d.strip().lower().lstrip('@') for d in C.get('xarf_domains', '').split(',') if d.strip()]
+    return any(t.lower().split('@')[-1] == d or t.lower().endswith('.' + d) for t in to for d in doms)
+
+def build_xarf(it):
+    """The X-ARF version 3 report (JSON) for one address."""
+    rtype, port = XARF_TYPE.get(it['jail'], XARF_DEFAULT)
+    dom = C['from_address'].split('@')[-1]
+    proof = '\n'.join(it['lines']) or (it.get('note') or JAILS.get(it['jail'], 'attack blocked by our firewall'))
+    rep = {'ReportClass': 'Activity', 'ReportType': rtype,
+           'Date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(it['time'])),
+           'SourceIp': it['ip'], 'DestinationIp': C['server_ip'], 'DestinationPort': port,
+           'Samples': [{'ContentType': 'text/plain', 'Base64Encoded': False,
+                        'Description': 'Log lines from our server: ' + (it.get('note') or JAILS.get(it['jail'], it['jail'])),
+                        'Payload': proof[:4000]}]}
+    return {'Version': '3', 'ReporterInfo': {'ReporterOrg': C['site_name'], 'ReporterOrgDomain': dom,
+            'ReporterOrgEmail': C['from_address'], 'ReporterContactEmail': C['from_address'],
+            'ReporterContactName': C['from_name']}, 'Disclosure': True, 'Report': rep}
+
+MONTHS = {m: i for i, m in enumerate(('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'), 1)}
+
+def line_time(l):
+    """The time of one log line (web access log, web error log or ISO), as seconds, or 0."""
+    m = re.search(r'\[(\d+)/(\w{3})/(\d{4}):(\d+):(\d+):(\d+) ([-+])(\d\d)(\d\d)\]', l)
+    if m and m.group(2) in MONTHS:
+        import calendar
+        t = calendar.timegm((int(m.group(3)), MONTHS[m.group(2)], int(m.group(1)), int(m.group(4)), int(m.group(5)), int(m.group(6)), 0, 0, 0))
+        off = (int(m.group(8)) * 3600 + int(m.group(9)) * 60) * (1 if m.group(7) == '+' else -1)
+        return t - off
+    m = re.search(r'\[\w{3} (\w{3}) +(\d+) (\d+):(\d+):(\d+)(?:\.\d+)? (\d{4})\]', l)
+    if m and m.group(1) in MONTHS:
+        return time.mktime((int(m.group(6)), MONTHS[m.group(1)], int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), 0, 0, -1))
+    m = re.search(r'(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)', l)
+    if m:
+        return time.mktime(tuple(int(x) for x in m.groups()) + (0, 0, -1))
+    return 0
+
+def web_details(lines):
+    """From web log lines: the paths asked for, the methods, the answers of our server and the user agent."""
+    paths, methods, codes, ua = [], [], [], ''
+    for l in lines:
+        m = re.search(r'"(GET|POST|HEAD|OPTIONS|PUT|DELETE|TRACE|CONNECT) (\S+) HTTP/[\d.]+" (\d{3})', l)
+        if m:
+            if m.group(2) not in paths: paths.append(m.group(2))
+            if m.group(1) not in methods: methods.append(m.group(1))
+            if int(m.group(3)) not in codes: codes.append(int(m.group(3)))
+            u = re.findall(r'"([^"]*)"', l)
+            if len(u) >= 3 and u[-1] not in ('', '-'): ua = u[-1]
+            continue
+        m = re.search(r'client denied by server configuration: \S*?/public_html(/\S*)', l) or re.search(r'File does not exist: \S*?/public_html(/\S*)', l)
+        if m and m.group(1) not in paths: paths.append(m.group(1))
+    return paths, methods, codes, ua
+
+def iso(ts): return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(ts))
+
+def build_xarf4(it):
+    """The X-ARF version 4 report (JSON) for one address (xarf.org): login_attack or reconnaissance.
+    Returns None when the attack does not fit one of these two kinds (then version 3 is used)."""
+    import uuid, base64, hashlib
+    rtype, port = XARF_TYPE.get(it['jail'], XARF_DEFAULT)
+    dom = C['from_address'].split('@')[-1]
+    who = {'org': C['site_name'], 'contact': C['from_address'], 'domain': dom}
+    what = it.get('note') or JAILS.get(it['jail'], it['jail'])
+    proof = '\n'.join(it['lines']) or what
+    times = [t for t in (line_time(l) for l in it['lines']) if t] or [it['time']]
+    doc = {'xarf_version': '4.2.0', 'report_id': str(uuid.uuid4()), 'timestamp': iso(it['time']),
+           'reporter': who, 'sender': dict(who), 'source_identifier': it['ip'], 'category': 'connection',
+           'evidence_source': 'firewall_logs', 'destination_ip': C['server_ip'], 'destination_port': port, 'protocol': 'tcp',
+           'first_seen': iso(min(times)), 'last_seen': iso(max(max(times), it['time'])),
+           'description': ('Attack on %s: %s' % (C['site_name'], what))[:1000],
+           'evidence': [{'content_type': 'text/plain', 'description': ('Log lines from our server: ' + what)[:500],
+                         'payload': base64.b64encode(proof[:4000].encode('utf-8')).decode(),
+                         'hash': 'sha256:' + hashlib.sha256(proof[:4000].encode('utf-8')).hexdigest()}]}
+    paths, methods, codes, ua = web_details(it['lines'])
+    # apache-auth is mostly asking for protected files (.env, .htpasswd): with web paths it is reconnaissance
+    if rtype == 'LoginAttack' and not (it['jail'] == 'apache-auth' and paths):
+        doc['type'] = 'login_attack'
+        return doc
+    if port not in (80, 443): return None
+    if not paths:
+        # the error log does not say which files were asked for (e.g. "Primary script unknown"): look in the access logs
+        try: _, _, extra = log_proof(it['ip'], days=2)
+        except Exception: extra = []
+        paths, methods, codes, ua = web_details(extra)
+        if paths:
+            proof = (proof + '\n' + '\n'.join(extra))[:4000]
+            doc['evidence'][0]['payload'] = base64.b64encode(proof.encode('utf-8')).decode()
+            doc['evidence'][0]['hash'] = 'sha256:' + hashlib.sha256(proof.encode('utf-8')).hexdigest()
+    if not paths: return None
+    doc['type'] = 'reconnaissance'; doc['probed_resources'] = paths[:50]
+    if methods: doc['http_methods'] = methods
+    if codes: doc['response_codes'] = codes
+    if ua: doc['user_agent'] = ua[:300]
+    if it.get('failures'): doc['total_probes'] = max(1, int(it['failures']))
+    doc['automated_tool'] = True
+    return doc
+
+def build_xarf_doc(it):
+    """X-ARF in the version of the setting xarf_version (4 or 3). Version 4 falls back to 3 when it does not fit."""
+    if str(C.get('xarf_version', '4')).strip() == '3': return build_xarf(it)
+    return build_xarf4(it) or build_xarf(it)
+
+def send(to, subject, body, xarf=None):
+    if xarf:
+        # RFC 6522 report: 1. the letter, 2. Feedback-Type: xarf, 3. xarf.json (the way github.com/abusix/xarf shows it)
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+        from email.mime.nonmultipart import MIMENonMultipart
+        from email.mime.application import MIMEApplication
+        m = MIMEMultipart('report', report_type='feedback-report')
+        from email.charset import Charset, QP
+        cs = Charset('utf-8'); cs.body_encoding = QP          # the letter stays readable as plain text
+        m.attach(MIMEText(body, 'plain', cs))
+        fb = MIMENonMultipart('message', 'feedback-report'); fb['Content-Disposition'] = 'inline'
+        fb.set_payload('Feedback-Type: xarf\nUser-Agent: ReportBadBots/1.0\nVersion: 1\n'); m.attach(fb)
+        js = MIMEApplication(json.dumps(xarf, indent=1).encode('utf-8'), 'json', name='xarf.json')
+        js.add_header('Content-Disposition', 'attachment', filename='xarf.json'); m.attach(js)
+    else:
+        m = EmailMessage(); m.set_content(body)
+    m['From'] = '%s <%s>' % (C['from_name'], C['from_address']); m['To'] = to; m['Subject'] = subject
+    m['Date'] = email.utils.formatdate(localtime=True)
+    dom = C['from_address'].split('@')[-1]
+    m['Message-ID'] = '<%s@%s>' % (xarf['report_id'], dom) if xarf and xarf.get('report_id') else email.utils.make_msgid(domain=dom)
+    raw = m.as_bytes()
+    p = subprocess.run(['/usr/sbin/sendmail', '-t', '-oi', '-f', C['from_address']], input=raw, capture_output=True, timeout=60)
+    return p.returncode == 0, raw
+
+def copies_dir():
+    return os.path.join(C['state_dir'], 'sent')
+
+def keep_copy(tag, raw):
+    """Keeps an exact copy of each report sent (state_dir/sent/TAG.eml), to read later."""
+    d = copies_dir(); os.makedirs(d, mode=0o700, exist_ok=True)
+    with open(os.path.join(d, re.sub(r'[^A-Za-z0-9_.-]', '_', tag) + '.eml'), 'wb') as f: f.write(raw)
+
+def clean_copies():
+    """Removes copies older than keep_copies_days (0 = keep no copies)."""
+    d = copies_dir(); days = int(C['keep_copies_days'] or 0)
+    if not os.path.isdir(d): return
+    for fn in os.listdir(d):
+        p = os.path.join(d, fn)
+        if fn.endswith('.eml') and os.path.isfile(p) and os.path.getmtime(p) < time.time() - days * 86400: os.remove(p)
+
+def read_replies(s):
+    """Looks in the mailbox for answers to our reports: the tag in the subject or text, or a mail from a provider we wrote to."""
+    md = C['maildir']
+    if not md or not os.path.isdir(md): return []
+    tags = {r['tag']: r for r in s['reports']}
+    domains = {}
+    for r in s['reports']:
+        for t in r['to']: domains.setdefault(t.split('@')[1], r['tag'])
+    own = C['from_address'].split('@')[-1].lower()
+    new = []; seen = set(s.get('seen_mail', []))
+    for sub in ('new', 'cur'):
+        d = os.path.join(md, sub)
+        if not os.path.isdir(d): continue
+        for fn in os.listdir(d):
+            key = fn.split(':')[0]
+            if key in seen: continue
+            path = os.path.join(d, fn)
+            try:
+                if os.path.getmtime(path) < time.time() - 40 * 86400: continue
+                msg = email.message_from_binary_file(open(path, 'rb'), policy=email.policy.default)
+            except Exception: continue
+            subj = str(msg.get('Subject', '')); frm = str(msg.get('From', ''))
+            addr = email.utils.parseaddr(frm)[1].lower()
+            if addr.endswith('@' + own): seen.add(key); continue      # our own summary mails
+            tag = None
+            mt = TAGRE.search(subj)
+            if mt and mt.group(0) in tags: tag = mt.group(0)
+            elif '@' in addr:
+                dom = addr.split('@')[1]
+                for k, v in domains.items():
+                    if dom == k or dom.endswith('.' + k) or k.endswith('.' + dom): tag = v; break
+            if not tag:
+                try:
+                    body = msg.get_body(preferencelist=('plain',)); txt = body.get_content() if body else ''
+                except Exception: txt = ''
+                mt = TAGRE.search(txt or '')
+                if mt and mt.group(0) in tags: tag = mt.group(0)
+            if tag:
+                seen.add(key)
+                bounce = bool(re.search(r'(?i)mailer-daemon|postmaster|undeliver|delivery status|returned mail', frm + ' ' + subj))
+                rep = {'tag': tag, 'date': str(msg.get('Date', '')), 'from': frm[:120], 'subject': subj[:160], 'bounce': bounce}
+                s['replies'].append(rep); new.append(rep); tags[tag]['answered'] = True
+    s['seen_mail'] = sorted(seen)[-5000:]
+    return new
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else '--test'
+    if arg == '--cron':
+        arg = {'send': '--send', 'test': '--test'}.get(C['mode'], 'off')
+        if arg == 'off': return
+    if arg not in ('--test', '--send', '--dry'):
+        print('Report Bad Bots 1.0 - by USPartner.ca - https://uspartner.ca/guides/badbots/start')
+        print('Use: report-bad-bots --test (show only) | --send (send now) | --cron (daily task, follows "mode")'); return
+    testing = arg != '--send'
+    s = load(); now = time.time()
+    nets = own_nets()
+    def ours(ip):   # private or one of our own networks: never reported, whatever the source
+        try: a = ipaddress.ip_address(ip); return a.is_private or any(a in n for n in nets)
+        except ValueError: return True
+    want = set(j for j in re.split(r'[\s,]+', C['jails']) if j) or set(JAILS)
+    srcs = set(x.strip() for x in C['sources'].split(','))
+    rows = []
+    if 'fail2ban' in srcs and os.path.exists(C['fail2ban_db']):
+        c = sqlite3.connect(C['fail2ban_db'])
+        rows = list(c.execute('select jail, ip, timeofban, data from bans where timeofban > ? order by timeofban', (now - 26 * 3600,)))
+    per_ip = {}
+    if 'firewall' in srcs:
+        for ip in firewall_ips():
+            if ours(ip): continue
+            st = s['ips'].get(ip)
+            if st and now - st['reported'] < int(C['report_again_days']) * 86400: continue
+            last, cnt, lines = log_proof(ip)
+            if cnt and last > now - 26 * 3600:   # only with fresh proof from our own logs
+                per_ip[ip] = {'ip': ip, 'jail': 'firewall', 'time': last, 'failures': cnt, 'lines': lines}
+    if 'list' in srcs:
+        for ip, note in list_ips():
+            if ours(ip): continue
+            st = s['ips'].get(ip)
+            if st and now - st['reported'] < int(C['report_again_days']) * 86400: continue
+            last, cnt, lines = log_proof(ip, days=7)
+            if not cnt and not note: continue       # nothing to show the provider
+            per_ip[ip] = {'ip': ip, 'jail': 'list', 'time': last or now, 'failures': cnt, 'lines': lines, 'note': note}
+    for jail, ip, tob, data in rows:
+        if jail == 'recidive' or jail not in want: continue
+        try:
+            a = ipaddress.ip_address(ip)
+            if a.version != 4 or a.is_private or any(a in n for n in nets): continue
+        except ValueError: continue
+        try: d = json.loads(data)
+        except Exception: d = {}
+        if ip not in per_ip or tob > per_ip[ip]['time']:
+            per_ip[ip] = {'ip': ip, 'jail': jail, 'time': tob, 'failures': int(d.get('failures', 0) or 0), 'lines': evidence(data)}
+    again = int(C['report_again_days']) * 86400; fua = int(C['followup_after_days']) * 86400
+    groups = defaultdict(list); follow = {}; recent = 0; nocontact = []
+    for ip, it in per_ip.items():
+        st = s['ips'].get(ip); fu = False
+        if st and now - st['reported'] < again:
+            ans = any(r.get('answered') for r in s['reports'] if r['tag'] == st['tag'])
+            if now - st['reported'] > fua and not st.get('followup') and not ans: fu = True
+            else: recent += 1; continue
+        to = abuse_contacts(ip)
+        if not to: nocontact.append(ip); continue
+        key = ','.join(to) + ('|' + ip if wants_xarf(to) else '')   # X-ARF providers: one mail per address
+        groups[key].append(it); follow[key] = follow.get(key, False) or fu
+    sent = []; n = len(s['reports'])
+    for key, items in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        if len(sent) >= int(C['max_reports']): break
+        n += 1; tag = '%s%s-%d' % (C['tag'], time.strftime('%Y%m%d'), n); fu = follow[key]
+        subject = '%sAbuse report [%s]: attack from %s%s on %s' % ('Follow-up: ' if fu else '', tag, items[0]['ip'],
+                  (' and %d more' % (len(items) - 1)) if len(items) > 1 else '', C['site_name'])
+        body = build_body(items, fu); addr = key.split('|')[0]
+        xf = build_xarf_doc(items[0]) if '|' in key else None
+        if testing:
+            print('=' * 70); print('To:', addr); print('Subject:', subject); print(body)
+            if xf: print('--- attached xarf.json (X-ARF) ---'); print(json.dumps(xf, indent=1))
+            sent.append((tag, addr + (' (X-ARF)' if xf else ''), items, fu)); continue
+        ok, raw = send(addr, subject, body, xf)
+        log('%s %s to=%s ips=%s%s' % ('SENT' if ok else 'FAILED', tag, addr, ' '.join(i['ip'] for i in items), ' xarf' if xf else ''))
+        if ok and int(C['keep_copies_days'] or 0) > 0:
+            try: keep_copy(tag, raw)
+            except OSError as e: log('COPY FAILED %s %s' % (tag, e))
+        if ok:
+            sent.append((tag, addr + (' (X-ARF)' if xf else ''), items, fu))
+            s['reports'].append({'tag': tag, 'to': addr.split(','), 'ips': [i['ip'] for i in items], 'date': now, 'followup': fu, 'answered': False})
+            for i in items:
+                prev = s['ips'].get(i['ip'])
+                if fu and prev: prev['followup'] = now
+                else: s['ips'][i['ip']] = {'reported': now, 'tag': tag}
+    new = [] if testing else read_replies(s)
+    L = ['Report Bad Bots - %s - %s' % (time.strftime('%Y-%m-%d %H:%M'), C['site_name']), '']
+    L.append('Bad bots found (fail2ban, firewall, your list): %d' % len(per_ip))
+    L.append('Reports %s: %d' % ('that WOULD be sent (test, nothing sent)' if testing else 'sent', len(sent)))
+    for tag, key, items, fu in sent:
+        L.append('  %s  %s%s  %s' % (tag, 'FOLLOW-UP ' if fu else '', key, ' '.join(i['ip'] for i in items)))
+    L.append('Already reported recently (not sent again): %d' % recent)
+    L.append('No abuse address found: %d %s' % (len(nocontact), ' '.join(nocontact[:20])))
+    L.append(''); L.append('New answers from providers: %d' % len(new))
+    for r in new: L.append('  %s  %s%s  %s' % (r['tag'], 'BOUNCE ' if r['bounce'] else '', r['from'], r['subject']))
+    tot = len(s['reports']); ans = sum(1 for r in s['reports'] if r.get('answered'))
+    L.append(''); L.append('Since the start: %d reports, %d answered.' % (tot, ans))
+    summary = '\n'.join(L); print(summary)
+    if not testing:
+        try: clean_copies()
+        except OSError as e: log('CLEAN FAILED %s' % e)
+        save(s); log('RUN sent=%d answers=%d' % (len(sent), len(new)))
+        if (sent or new) and C['summary_to']:
+            send(C['summary_to'], 'Report Bad Bots: %d reports sent, %d answers' % (len(sent), len(new)), summary)
+
+if __name__ == '__main__':
+    main()

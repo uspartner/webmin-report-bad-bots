@@ -1,0 +1,6 @@
+desc=Report Bad Bots
+longdesc=Tells the providers of attacking machines blocked by fail2ban, with the proof, and reads their answers.
+category=net
+os_support=*-linux
+version=1.0
+author=USPartner.ca
